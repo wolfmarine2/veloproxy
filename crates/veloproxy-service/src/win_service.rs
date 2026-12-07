@@ -5,7 +5,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use veloproxy_core::{AppConfig, ServiceRunner};
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -15,7 +16,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 pub const SERVICE_NAME: &str = "VeloProxyService";
 pub const SERVICE_DISPLAY_NAME: &str = "VeloProxy Proxy Service";
 pub const SERVICE_DESCRIPTION: &str =
-    "Lightweight SOCKS5 & HTTP proxy server with authentication (VeloProxy)";
+    "Lightweight SOCKS5 (TCP/UDP), HTTP proxy & TCP/UDP port forwarder (VeloProxy)";
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -110,6 +111,29 @@ pub fn install_service(auto_start: bool) -> Result<()> {
         .context("failed to create VeloProxyService")?;
 
     let _ = service.set_description(SERVICE_DESCRIPTION);
+
+    // Configure automatic recovery (restart after 3s on unexpected failure, equivalent to --forever)
+    let recovery = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(3),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(3),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+        ]),
+    };
+    let _ = service.update_failure_actions(recovery);
+    let _ = service.set_failure_actions_on_non_crash_failures(true);
 
     // Ensure default config exists so the service starts cleanly
     let _ = AppConfig::load_or_default(&AppConfig::default_config_path());

@@ -1,6 +1,6 @@
 use crate::auth::Authenticator;
-use crate::config::{AppConfig, PortMode, RuntimeStatus};
-use crate::{http_proxy, socks5};
+use crate::config::{AppConfig, ForwardProtocol, PortMode, RuntimeStatus};
+use crate::{forward, http_proxy, socks5};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ enum ListenerKind {
     Mixed,
 }
 
-/// Running proxy server instance with bound listeners and graceful shutdown.
+/// Running proxy & port-forwarding server instance with graceful shutdown.
 pub struct ProxyServer {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -86,6 +86,7 @@ impl ProxyServer {
         config.validate()?;
         let auth = Arc::new(Authenticator::new(config.auth.clone()));
         let timeout = Duration::from_secs(config.connect_timeout_secs.max(1));
+        let udp_enabled = config.socks5_udp_enabled;
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
         let mut endpoints = Vec::new();
@@ -98,14 +99,16 @@ impl ProxyServer {
                         .await
                         .with_context(|| format!("failed to bind SOCKS5 listener on {addr}"))?;
                     let local_addr = listener.local_addr()?;
-                    info!("SOCKS5 proxy listening on {local_addr}");
-                    endpoints.push(format!("SOCKS5://{local_addr}"));
+                    let udp_tag = if udp_enabled { "+UDP" } else { "" };
+                    info!("SOCKS5{udp_tag} proxy listening on {local_addr}");
+                    endpoints.push(format!("SOCKS5{udp_tag}://{local_addr}"));
                     tasks.push(spawn_accept_loop(
                         listener,
                         ListenerKind::Socks5,
                         auth.clone(),
                         metrics.clone(),
                         timeout,
+                        udp_enabled,
                         cancel.clone(),
                     ));
                 }
@@ -123,6 +126,7 @@ impl ProxyServer {
                         auth.clone(),
                         metrics.clone(),
                         timeout,
+                        udp_enabled,
                         cancel.clone(),
                     ));
                 }
@@ -133,16 +137,58 @@ impl ProxyServer {
                     .await
                     .with_context(|| format!("failed to bind Mixed proxy listener on {addr}"))?;
                 let local_addr = listener.local_addr()?;
-                info!("Mixed (SOCKS5 + HTTP) proxy listening on {local_addr}");
-                endpoints.push(format!("MIXED://{local_addr}"));
+                let udp_tag = if udp_enabled { "+UDP" } else { "" };
+                info!("Mixed (SOCKS5{udp_tag} + HTTP) proxy listening on {local_addr}");
+                endpoints.push(format!("MIXED{udp_tag}://{local_addr}"));
                 tasks.push(spawn_accept_loop(
                     listener,
                     ListenerKind::Mixed,
                     auth.clone(),
                     metrics.clone(),
                     timeout,
+                    udp_enabled,
                     cancel.clone(),
                 ));
+            }
+        }
+
+        // Start enabled TCP / UDP port forwarding rules
+        for rule in &config.forwards {
+            if !rule.enabled {
+                continue;
+            }
+            let listen_addr = rule.normalized_listen_addr()?;
+            let target = rule.target_addr.trim().to_string();
+
+            if matches!(
+                rule.protocol,
+                ForwardProtocol::Tcp | ForwardProtocol::TcpUdp
+            ) {
+                let (bound, task) = forward::start_tcp_forward(
+                    listen_addr,
+                    target.clone(),
+                    metrics.clone(),
+                    timeout,
+                    cancel.clone(),
+                )
+                .await?;
+                endpoints.push(format!("TCP-FWD://{bound} -> {target}"));
+                tasks.push(task);
+            }
+
+            if matches!(
+                rule.protocol,
+                ForwardProtocol::Udp | ForwardProtocol::TcpUdp
+            ) {
+                let (bound, task) = forward::start_udp_forward(
+                    listen_addr,
+                    target.clone(),
+                    metrics.clone(),
+                    cancel.clone(),
+                )
+                .await?;
+                endpoints.push(format!("UDP-FWD://{bound} -> {target}"));
+                tasks.push(task);
             }
         }
 
@@ -170,12 +216,14 @@ impl ProxyServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_accept_loop(
     listener: TcpListener,
     kind: ListenerKind,
     auth: Arc<Authenticator>,
     metrics: Arc<ProxyMetrics>,
     connect_timeout: Duration,
+    udp_enabled: bool,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -192,7 +240,15 @@ fn spawn_accept_loop(
                             let metrics = metrics.clone();
                             tokio::spawn(async move {
                                 metrics.on_connect();
-                                let res = dispatch_connection(stream, peer_addr, kind, auth, metrics.clone(), connect_timeout).await;
+                                let res = dispatch_connection(
+                                    stream,
+                                    peer_addr,
+                                    kind,
+                                    auth,
+                                    metrics.clone(),
+                                    connect_timeout,
+                                    udp_enabled,
+                                ).await;
                                 metrics.on_disconnect();
                                 if let Err(e) = res {
                                     debug!("connection from {peer_addr} ended: {e:#}");
@@ -210,6 +266,7 @@ fn spawn_accept_loop(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_connection(
     stream: TcpStream,
     peer_addr: std::net::SocketAddr,
@@ -217,10 +274,19 @@ async fn dispatch_connection(
     auth: Arc<Authenticator>,
     metrics: Arc<ProxyMetrics>,
     connect_timeout: Duration,
+    udp_enabled: bool,
 ) -> Result<()> {
     match kind {
         ListenerKind::Socks5 => {
-            socks5::handle_connection(stream, peer_addr, auth, metrics, connect_timeout).await
+            socks5::handle_connection(
+                stream,
+                peer_addr,
+                auth,
+                metrics,
+                connect_timeout,
+                udp_enabled,
+            )
+            .await
         }
         ListenerKind::Http => {
             http_proxy::handle_connection(stream, peer_addr, auth, metrics, connect_timeout).await
@@ -234,7 +300,15 @@ async fn dispatch_connection(
                 return Ok(());
             }
             if peek_buf[0] == 0x05 {
-                socks5::handle_connection(stream, peer_addr, auth, metrics, connect_timeout).await
+                socks5::handle_connection(
+                    stream,
+                    peer_addr,
+                    auth,
+                    metrics,
+                    connect_timeout,
+                    udp_enabled,
+                )
+                .await
             } else {
                 http_proxy::handle_connection(stream, peer_addr, auth, metrics, connect_timeout)
                     .await
@@ -264,14 +338,15 @@ impl ServiceRunner {
         let mut last_mtime = file_mtime(&self.config_path);
         let mut last_error: Option<String> = None;
 
-        let mut server = match ProxyServer::start_with_metrics(current_config.clone(), metrics.clone()).await {
-            Ok(srv) => Some(srv),
-            Err(e) => {
-                error!("Failed to start proxy server: {e:#}");
-                last_error = Some(format!("{e:#}"));
-                None
-            }
-        };
+        let mut server =
+            match ProxyServer::start_with_metrics(current_config.clone(), metrics.clone()).await {
+                Ok(srv) => Some(srv),
+                Err(e) => {
+                    error!("Failed to start proxy server: {e:#}");
+                    last_error = Some(format!("{e:#}"));
+                    None
+                }
+            };
 
         let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -288,7 +363,7 @@ impl ServiceRunner {
                         last_mtime = mtime;
                         match AppConfig::load_from(&self.config_path) {
                             Ok(new_cfg) if new_cfg != current_config => {
-                                info!("Detected config change, reloading proxy listeners...");
+                                info!("Detected config change, reloading proxy & forwarding listeners...");
                                 if let Some(old_srv) = server.take() {
                                     old_srv.shutdown().await;
                                 }

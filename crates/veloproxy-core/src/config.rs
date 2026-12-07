@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 /// Port listening mode for VeloProxy.
@@ -12,6 +14,115 @@ pub enum PortMode {
     Separate,
     /// Run a single mixed port that auto-detects SOCKS5 vs HTTP.
     Mixed,
+}
+
+/// Transport protocol for port forwarding rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardProtocol {
+    #[default]
+    Tcp,
+    Udp,
+    TcpUdp,
+}
+
+impl ForwardProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::TcpUdp => "TCP+UDP",
+        }
+    }
+}
+
+/// A single TCP/UDP port forwarding rule (e.g., `:12443 -> 192.168.253.9:443`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardRule {
+    pub enabled: bool,
+    pub name: String,
+    pub protocol: ForwardProtocol,
+    /// Listen address, supports `0.0.0.0:12443`, `127.0.0.1:12443`, `[::]:12443`, or `:12443`.
+    pub listen_addr: String,
+    /// Upstream target `host:port`, e.g. `192.168.253.9:443` or `172.8.1.3:3389`.
+    pub target_addr: String,
+}
+
+impl Default for ForwardRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            protocol: ForwardProtocol::Tcp,
+            listen_addr: ":12443".to_string(),
+            target_addr: String::new(),
+        }
+    }
+}
+
+impl ForwardRule {
+    /// Normalize goproxy-style shorthand (`:12443` or `12443`) into a full socket address string.
+    pub fn normalized_listen_addr(&self) -> Result<SocketAddr> {
+        normalize_listen_socket_addr(&self.listen_addr)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let listen = self
+            .normalized_listen_addr()
+            .with_context(|| format!("无效的转发监听地址: {}", self.listen_addr))?;
+        if listen.port() == 0 {
+            anyhow::bail!("转发监听端口不能为 0: {}", self.listen_addr);
+        }
+
+        let target = self.target_addr.trim();
+        if target.is_empty() {
+            anyhow::bail!("转发目标地址不能为空（规则监听 {}）", self.listen_addr);
+        }
+        let (host, port_str) = split_host_port(target)
+            .with_context(|| format!("无效的转发目标地址（应为 host:port）: {target}"))?;
+        if host.is_empty() {
+            anyhow::bail!("转发目标主机不能为空: {target}");
+        }
+        let port: u16 = port_str
+            .parse()
+            .with_context(|| format!("转发目标端口无效: {target}"))?;
+        if port == 0 {
+            anyhow::bail!("转发目标端口不能为 0: {target}");
+        }
+
+        Ok(())
+    }
+}
+
+pub fn normalize_listen_socket_addr(raw: &str) -> Result<SocketAddr> {
+    let s = raw.trim();
+    if s.is_empty() {
+        anyhow::bail!("监听地址不能为空");
+    }
+    if let Some(port_str) = s.strip_prefix(':') {
+        let port: u16 = port_str
+            .parse()
+            .with_context(|| format!("无效端口号: {s}"))?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    if let Ok(port) = s.parse::<u16>() {
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    s.parse::<SocketAddr>()
+        .with_context(|| format!("无效的监听地址（示例: 0.0.0.0:12443 或 :12443）: {s}"))
+}
+
+fn split_host_port(addr: &str) -> Result<(&str, &str)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, port_part) = rest
+            .split_once("]:")
+            .context("IPv6 目标地址应为 [ip]:port 格式")?;
+        Ok((host, port_part))
+    } else {
+        addr.rsplit_once(':')
+            .context("目标地址缺少端口，应为 host:port 格式")
+    }
 }
 
 /// Username/password authentication settings.
@@ -44,6 +155,8 @@ pub struct AppConfig {
     pub socks5_enabled: bool,
     /// SOCKS5 port when in `Separate` mode.
     pub socks5_port: u16,
+    /// Enable SOCKS5 UDP ASSOCIATE (RFC 1928) relay.
+    pub socks5_udp_enabled: bool,
     /// Enable HTTP/HTTPS listener when in `Separate` mode.
     pub http_enabled: bool,
     /// HTTP/HTTPS port when in `Separate` mode.
@@ -52,6 +165,8 @@ pub struct AppConfig {
     pub mixed_port: u16,
     /// Username/password authentication configuration.
     pub auth: AuthConfig,
+    /// TCP / UDP port forwarding rules.
+    pub forwards: Vec<ForwardRule>,
     /// Outbound TCP connect timeout in seconds.
     pub connect_timeout_secs: u64,
     /// Minimize GUI window to system tray when clicking close button.
@@ -67,10 +182,12 @@ impl Default for AppConfig {
             port_mode: PortMode::Separate,
             socks5_enabled: true,
             socks5_port: 1080,
+            socks5_udp_enabled: true,
             http_enabled: true,
             http_port: 8080,
             mixed_port: 7890,
             auth: AuthConfig::default(),
+            forwards: Vec::new(),
             connect_timeout_secs: 15,
             minimize_to_tray_on_close: true,
             start_minimized: false,
@@ -168,30 +285,65 @@ impl AppConfig {
         if self.bind_addr.trim().is_empty() {
             anyhow::bail!("监听地址不能为空");
         }
-        let _: std::net::IpAddr = self
+        let bind_ip: std::net::IpAddr = self
             .bind_addr
             .parse()
             .with_context(|| format!("无效的监听 IP 地址: {}", self.bind_addr))?;
 
+        let enabled_forwards = self.forwards.iter().filter(|f| f.enabled).count();
+        let mut tcp_bindings: HashSet<SocketAddr> = HashSet::new();
+        let mut udp_bindings: HashSet<SocketAddr> = HashSet::new();
+
         match self.port_mode {
             PortMode::Separate => {
-                if !self.socks5_enabled && !self.http_enabled {
-                    anyhow::bail!("独立端口模式下至少需要启用 SOCKS5 或 HTTP 中的一个");
+                if !self.socks5_enabled && !self.http_enabled && enabled_forwards == 0 {
+                    anyhow::bail!("至少需要启用 SOCKS5、HTTP 或一条端口转发规则");
                 }
-                if self.socks5_enabled && self.socks5_port == 0 {
-                    anyhow::bail!("SOCKS5 端口不能为 0");
+                if self.socks5_enabled {
+                    if self.socks5_port == 0 {
+                        anyhow::bail!("SOCKS5 端口不能为 0");
+                    }
+                    tcp_bindings.insert(SocketAddr::new(bind_ip, self.socks5_port));
                 }
-                if self.http_enabled && self.http_port == 0 {
-                    anyhow::bail!("HTTP 端口不能为 0");
-                }
-                if self.socks5_enabled && self.http_enabled && self.socks5_port == self.http_port {
-                    anyhow::bail!("独立端口模式下 SOCKS5 与 HTTP 端口不能相同，请改用混合端口模式");
+                if self.http_enabled {
+                    if self.http_port == 0 {
+                        anyhow::bail!("HTTP 端口不能为 0");
+                    }
+                    let addr = SocketAddr::new(bind_ip, self.http_port);
+                    if !tcp_bindings.insert(addr) {
+                        anyhow::bail!(
+                            "独立端口模式下 SOCKS5 与 HTTP 端口不能相同，请改用混合端口模式"
+                        );
+                    }
                 }
             }
             PortMode::Mixed => {
                 if self.mixed_port == 0 {
                     anyhow::bail!("混合端口不能为 0");
                 }
+                tcp_bindings.insert(SocketAddr::new(bind_ip, self.mixed_port));
+            }
+        }
+
+        for rule in &self.forwards {
+            if !rule.enabled {
+                continue;
+            }
+            rule.validate()?;
+            let listen = rule.normalized_listen_addr()?;
+            if matches!(
+                rule.protocol,
+                ForwardProtocol::Tcp | ForwardProtocol::TcpUdp
+            ) && !tcp_bindings.insert(listen)
+            {
+                anyhow::bail!("TCP 监听地址冲突: {listen}");
+            }
+            if matches!(
+                rule.protocol,
+                ForwardProtocol::Udp | ForwardProtocol::TcpUdp
+            ) && !udp_bindings.insert(listen)
+            {
+                anyhow::bail!("UDP 监听地址冲突: {listen}");
             }
         }
 
@@ -212,24 +364,45 @@ impl AppConfig {
 
     /// Human-readable summary of active listening endpoints.
     pub fn active_endpoints(&self) -> Vec<String> {
+        let mut list = Vec::new();
         match self.port_mode {
             PortMode::Separate => {
-                let mut list = Vec::new();
                 if self.socks5_enabled {
-                    list.push(format!("SOCKS5://{}:{}", self.bind_addr, self.socks5_port));
+                    let udp_tag = if self.socks5_udp_enabled { "+UDP" } else { "" };
+                    list.push(format!(
+                        "SOCKS5{udp_tag}://{}:{}",
+                        self.bind_addr, self.socks5_port
+                    ));
                 }
                 if self.http_enabled {
                     list.push(format!("HTTP://{}:{}", self.bind_addr, self.http_port));
                 }
-                list
             }
             PortMode::Mixed => {
-                vec![format!(
-                    "MIXED(SOCKS5+HTTP)://{}:{}",
+                let udp_tag = if self.socks5_udp_enabled { "+UDP" } else { "" };
+                list.push(format!(
+                    "MIXED(SOCKS5{udp_tag}+HTTP)://{}:{}",
                     self.bind_addr, self.mixed_port
-                )]
+                ));
             }
         }
+
+        for rule in &self.forwards {
+            if !rule.enabled {
+                continue;
+            }
+            let listen = rule
+                .normalized_listen_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| rule.listen_addr.clone());
+            list.push(format!(
+                "{}-FWD://{listen} -> {}",
+                rule.protocol.label(),
+                rule.target_addr
+            ));
+        }
+
+        list
     }
 }
 

@@ -4,7 +4,9 @@ use crate::tray::{TrayAction, TrayController};
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use veloproxy_core::{AppConfig, PortMode, RuntimeStatus};
+use veloproxy_core::{
+    import_goproxy_commands, AppConfig, ForwardProtocol, ForwardRule, PortMode, RuntimeStatus,
+};
 
 pub struct VeloProxyApp {
     config_path: PathBuf,
@@ -14,6 +16,11 @@ pub struct VeloProxyApp {
     http_port_str: String,
     mixed_port_str: String,
     show_password: bool,
+    new_fwd_name: String,
+    new_fwd_proto: ForwardProtocol,
+    new_fwd_listen: String,
+    new_fwd_target: String,
+    goproxy_script: String,
     service: ServiceSnapshot,
     gui_autostart: bool,
     runtime_status: Option<RuntimeStatus>,
@@ -47,6 +54,11 @@ impl VeloProxyApp {
             http_port_str,
             mixed_port_str,
             show_password: false,
+            new_fwd_name: String::new(),
+            new_fwd_proto: ForwardProtocol::Tcp,
+            new_fwd_listen: ":12443".to_string(),
+            new_fwd_target: String::new(),
+            goproxy_script: String::new(),
             service,
             gui_autostart,
             runtime_status,
@@ -56,6 +68,12 @@ impl VeloProxyApp {
             really_quit: false,
             initial_hide_pending,
         }
+    }
+
+    fn sync_port_inputs_from_config(&mut self) {
+        self.socks5_port_str = self.config.socks5_port.to_string();
+        self.http_port_str = self.config.http_port.to_string();
+        self.mixed_port_str = self.config.mixed_port.to_string();
     }
 
     fn set_ok(&mut self, msg: impl Into<String>) {
@@ -108,6 +126,27 @@ impl VeloProxyApp {
                 self.set_err(format!("保存配置失败: {e}"));
             }
         }
+    }
+
+    fn add_forward_rule(&mut self) {
+        let rule = ForwardRule {
+            enabled: true,
+            name: self.new_fwd_name.trim().to_string(),
+            protocol: self.new_fwd_proto,
+            listen_addr: self.new_fwd_listen.trim().to_string(),
+            target_addr: self.new_fwd_target.trim().to_string(),
+        };
+
+        if let Err(e) = rule.validate() {
+            self.set_err(format!("转发规则无效: {e}"));
+            return;
+        }
+
+        self.config.forwards.push(rule);
+        self.new_fwd_name.clear();
+        self.new_fwd_listen.clear();
+        self.new_fwd_target.clear();
+        self.set_ok("已添加转发规则，请点击底部「保存并应用配置」使其生效。");
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
@@ -171,11 +210,15 @@ impl eframe::App for VeloProxyApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.render_header(ui);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 self.render_service_section(ui);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 self.render_proxy_config_section(ui);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                self.render_forwards_section(ui);
+                ui.add_space(8.0);
+                self.render_actions_bar(ui);
+                ui.add_space(8.0);
                 self.render_runtime_stats_section(ui);
 
                 if let Some((msg, is_err)) = &self.feedback {
@@ -196,7 +239,7 @@ impl VeloProxyApp {
     fn render_header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("VeloProxy");
-            ui.label(egui::RichText::new("v0.1.0").weak());
+            ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = match self.service.state {
                     ServiceStateView::Running => ("● 服务运行中", egui::Color32::from_rgb(34, 177, 76)),
@@ -209,7 +252,7 @@ impl VeloProxyApp {
             });
         });
         ui.label(
-            egui::RichText::new("轻量级跨平台 SOCKS5 / HTTP 代理服务（支持账密验证、系统服务与托盘常驻）")
+            egui::RichText::new("轻量级跨平台 SOCKS5 (TCP/UDP) / HTTP 代理与 TCP/UDP 端口转发服务")
                 .small()
                 .weak(),
         );
@@ -218,14 +261,14 @@ impl VeloProxyApp {
     fn render_service_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("Windows 系统服务与自启动").strong());
+            ui.label(egui::RichText::new("Windows 系统服务与自启动（含异常自动重启）").strong());
             ui.add_space(4.0);
 
             ui.horizontal_wrapped(|ui| match self.service.state {
                 ServiceStateView::NotInstalled => {
                     if ui.button("安装并启动系统服务（推荐）").clicked() {
                         match service_ctl::install_and_start_service(true) {
-                            Ok(()) => self.set_ok("已请求安装并启动 VeloProxyService（开机自启）"),
+                            Ok(()) => self.set_ok("已请求安装并启动 VeloProxyService（开机自启 + 崩溃自动重启）"),
                             Err(e) => self.set_err(format!("{e}")),
                         }
                     }
@@ -263,14 +306,14 @@ impl VeloProxyApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             if matches!(
                 self.service.state,
                 ServiceStateView::Running | ServiceStateView::Stopped | ServiceStateView::Pending
             ) {
                 let mut svc_auto = self.service.auto_start;
                 if ui
-                    .checkbox(&mut svc_auto, "系统服务开机自启动（无需登录即可后台运行代理）")
+                    .checkbox(&mut svc_auto, "系统服务开机自启动（无需登录即可后台常驻运行）")
                     .changed()
                 {
                     match service_ctl::set_service_autostart(svc_auto) {
@@ -316,11 +359,15 @@ impl VeloProxyApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("端口模式:");
                 ui.radio_value(&mut self.config.port_mode, PortMode::Separate, "独立端口（默认）");
-                ui.radio_value(&mut self.config.port_mode, PortMode::Mixed, "混合单端口（SOCKS5 + HTTP）");
+                ui.radio_value(
+                    &mut self.config.port_mode,
+                    PortMode::Mixed,
+                    "混合单端口（SOCKS5 + HTTP）",
+                );
             });
 
             ui.add_space(4.0);
@@ -330,7 +377,15 @@ impl VeloProxyApp {
                         ui.checkbox(&mut self.config.socks5_enabled, "启用 SOCKS5 代理，端口:");
                         ui.add_enabled(
                             self.config.socks5_enabled,
-                            egui::TextEdit::singleline(&mut self.socks5_port_str).desired_width(70.0),
+                            egui::TextEdit::singleline(&mut self.socks5_port_str)
+                                .desired_width(70.0),
+                        );
+                        ui.add_enabled(
+                            self.config.socks5_enabled,
+                            egui::Checkbox::new(
+                                &mut self.config.socks5_udp_enabled,
+                                "启用 UDP 转发 (--udp)",
+                            ),
                         );
                     });
                     ui.horizontal(|ui| {
@@ -345,7 +400,12 @@ impl VeloProxyApp {
                     ui.horizontal(|ui| {
                         ui.label("混合端口（自动识别 SOCKS5 与 HTTP）:");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.mixed_port_str).desired_width(70.0),
+                            egui::TextEdit::singleline(&mut self.mixed_port_str)
+                                .desired_width(70.0),
+                        );
+                        ui.checkbox(
+                            &mut self.config.socks5_udp_enabled,
+                            "启用 SOCKS5 UDP 转发 (--udp)",
                         );
                     });
                 }
@@ -360,9 +420,7 @@ impl VeloProxyApp {
                         egui::TextEdit::singleline(&mut self.config.auth.username)
                             .desired_width(160.0),
                     );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("密  码:");
+                    ui.label("密码:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.config.auth.password)
                             .password(!self.show_password)
@@ -371,15 +429,156 @@ impl VeloProxyApp {
                     ui.checkbox(&mut self.show_password, "显示");
                 });
             }
+        });
+    }
+
+    fn render_forwards_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("端口转发规则（TCP / UDP）").strong());
+                ui.label(
+                    egui::RichText::new("监听支持 :12443 或 0.0.0.0:12443 格式")
+                        .small()
+                        .weak(),
+                );
+            });
+            ui.add_space(4.0);
+
+            if self.config.forwards.is_empty() {
+                ui.label(egui::RichText::new("暂无转发规则，可在下方添加或导入 goproxy 命令。").weak());
+            } else {
+                let mut remove_idx: Option<usize> = None;
+                for (idx, rule) in self.config.forwards.iter_mut().enumerate() {
+                    ui.push_id(idx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut rule.enabled, "");
+                            egui::ComboBox::from_id_salt("proto")
+                                .width(72.0)
+                                .selected_text(rule.protocol.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut rule.protocol, ForwardProtocol::Tcp, "TCP");
+                                    ui.selectable_value(&mut rule.protocol, ForwardProtocol::Udp, "UDP");
+                                    ui.selectable_value(
+                                        &mut rule.protocol,
+                                        ForwardProtocol::TcpUdp,
+                                        "TCP+UDP",
+                                    );
+                                });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rule.name)
+                                    .hint_text("备注")
+                                    .desired_width(82.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rule.listen_addr)
+                                    .hint_text(":12443")
+                                    .desired_width(105.0),
+                            );
+                            ui.label("->");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rule.target_addr)
+                                    .hint_text("192.168.1.10:443")
+                                    .desired_width(155.0),
+                            );
+                            if ui.small_button("删除").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove_idx {
+                    self.config.forwards.remove(idx);
+                    self.set_ok("已删除转发规则，请点击「保存并应用配置」使其生效。");
+                }
+            }
 
             ui.separator();
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("new_fwd_proto")
+                    .width(72.0)
+                    .selected_text(self.new_fwd_proto.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.new_fwd_proto, ForwardProtocol::Tcp, "TCP");
+                        ui.selectable_value(&mut self.new_fwd_proto, ForwardProtocol::Udp, "UDP");
+                        ui.selectable_value(
+                            &mut self.new_fwd_proto,
+                            ForwardProtocol::TcpUdp,
+                            "TCP+UDP",
+                        );
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_fwd_name)
+                        .hint_text("备注(可选)")
+                        .desired_width(82.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_fwd_listen)
+                        .hint_text(":12443")
+                        .desired_width(105.0),
+                );
+                ui.label("->");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_fwd_target)
+                        .hint_text("192.168.253.9:443")
+                        .desired_width(155.0),
+                );
+                if ui.button("+ 添加").clicked() {
+                    self.add_forward_rule();
+                }
+            });
+
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("快速导入 goproxy 命令 / .bat 脚本")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "直接粘贴原有 goproxy 启动脚本（支持 socks / http / tcp / udp 与 --udp 参数）：",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.goproxy_script)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                "\"C:\\Program Files\\goproxy\\proxy.exe\" socks -t tcp -p \"0.0.0.0:7890\" --udp-port 0 --udp\n\
+                                 \"C:\\Program Files\\goproxy\\proxy.exe\" tcp -p \":12443\" -T tcp -P \"192.168.253.9:443\"",
+                            ),
+                    );
+                    if ui.button("一键解析导入").clicked() {
+                        match import_goproxy_commands(&mut self.config, &self.goproxy_script) {
+                            Ok(report) => {
+                                self.sync_port_inputs_from_config();
+                                if report.socks_updated
+                                    || report.http_updated
+                                    || report.forwards_added > 0
+                                    || report.forwards_updated > 0
+                                {
+                                    self.set_ok(format!(
+                                        "导入成功（新增转发 {} 条，更新 {} 条），请点击「保存并应用配置」生效。",
+                                        report.forwards_added, report.forwards_updated
+                                    ));
+                                } else {
+                                    self.set_err("未识别到有效的 goproxy 命令，请检查粘贴内容。");
+                                }
+                            }
+                            Err(e) => self.set_err(format!("导入失败: {e}")),
+                        }
+                    }
+                });
+        });
+    }
+
+    fn render_actions_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.config.minimize_to_tray_on_close,
-                "点击窗口关闭按钮时自动缩小到系统托盘（不退出）",
+                "点关闭自动缩小到系统托盘",
             );
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(egui::RichText::new("保存并应用配置").strong())
                     .clicked()
@@ -387,7 +586,8 @@ impl VeloProxyApp {
                     self.save_config();
                 }
                 if ui.button("最小化到托盘").clicked() && self.tray.is_some() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
             });
         });
@@ -401,7 +601,11 @@ impl VeloProxyApp {
 
             if let Some(st) = &self.runtime_status {
                 if st.running {
-                    ui.label(format!("当前监听: {}", st.endpoints.join("   |   ")));
+                    ui.label("当前监听:");
+                    for ep in &st.endpoints {
+                        ui.label(egui::RichText::new(format!("  • {ep}")).monospace().small());
+                    }
+                    ui.add_space(4.0);
                     ui.label(format!(
                         "活跃连接: {}   |   累计连接: {}   |   鉴权失败: {}",
                         st.active_connections, st.total_connections, st.auth_failures
@@ -415,7 +619,10 @@ impl VeloProxyApp {
                     ui.label("代理服务当前未运行。");
                 }
                 if let Some(err) = &st.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 60, 60), format!("最近错误: {err}"));
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 60, 60),
+                        format!("最近错误: {err}"),
+                    );
                 }
             } else {
                 ui.label("尚未获取到服务运行状态。");

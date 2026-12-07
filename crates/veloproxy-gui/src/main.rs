@@ -15,8 +15,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VeloProxy")
-            .with_inner_size([540.0, 560.0])
-            .with_min_inner_size([460.0, 460.0]),
+            .with_inner_size([640.0, 720.0])
+            .with_min_inner_size([540.0, 520.0]),
         ..Default::default()
     };
 
