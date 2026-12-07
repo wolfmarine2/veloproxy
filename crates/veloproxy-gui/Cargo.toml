@@ -1,0 +1,23 @@
+[package]
+name = "veloproxy-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Desktop GUI client with system tray for VeloProxy"
+
+[[bin]]
+name = "veloproxy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe = "0.31"
+egui = "0.31"
+tray-icon = "0.20"
+veloproxy-core = { path = "../veloproxy-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+winreg = "0.55"

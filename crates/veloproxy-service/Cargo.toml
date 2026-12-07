@@ -1,0 +1,23 @@
+[package]
+name = "veloproxy-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Background service daemon for VeloProxy (Windows Service / CLI)"
+
+[[bin]]
+name = "veloproxy-service"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+veloproxy-core = { path = "../veloproxy-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
